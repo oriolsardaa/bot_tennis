@@ -1,0 +1,32 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Local virtual environment
+enviroment/
+venv/
+.venv/
+
+# Legacy notebook backup contains plaintext token - keep local only, never commit
+archive/main_v2_backup.ipynb
+
+# Personal betting history export
+data/tml-data/Export_Bet-Analytix.csv
+
+# Logs and temporary runtime outputs
+logs/
+*.log
+
+# Serialized ML artifacts
+models/*.joblib
+models/*.pkl
+
+# Python / pytest caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
