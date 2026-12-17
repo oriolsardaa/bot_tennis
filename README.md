@@ -10,6 +10,7 @@ Pipeline modular de Machine Learning i bot de Telegram per predir aces de tennis
 - `src/train.py`: entrenament del `RandomForestRegressor` i serialització amb `joblib` a `models/`.
 - `src/predict.py`: inferència ràpida des de disc, simètrica, normalització de superfícies i cerca difusa d'accents (`RapidFuzz`).
 - `src/betting_rules.py`: motor independent de regles de valor, llista negra de sacadors d'alta variància i avisos de transició de gira (`> 14` dies).
+- `src/backtest.py`: validació *walk-forward* estrictament cronològica (aïllada per `match_id`) que genera `reports/baseline_v2_fixed.md`.
 - `src/bot.py`: bot de Telegram amb `parse_mode="HTML"`, control d'accés (`ALLOWED_CHAT_ID`) i logging a `logs/bot.log`.
 - `tests/`: bateria de tests automàtics amb `pytest`.
 - `archive/`: còpia intacta del notebook original (`main_v2_backup.ipynb`) i documentació anterior.
@@ -35,6 +36,10 @@ Pipeline modular de Machine Learning i bot de Telegram per predir aces de tennis
 - **Entrenar i desar el model a `models/`:**
   ```bash
   ./enviroment/bin/python -m src.train
+  ```
+- **Executar el backtest cronològic (*walk-forward*):**
+  ```bash
+  ./enviroment/bin/python -m src.backtest
   ```
 - **Passar la bateria de tests:**
   ```bash
