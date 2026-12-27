@@ -6,10 +6,11 @@ scikit-learn==1.9.1
 joblib==1.6.0
 xgboost==3.4.1
 
-# Telegram bot & configuration
+# Telegram bot, configuration & data updates
 pyTelegramBotAPI==4.37.0
 python-dotenv==1.2.4
 RapidFuzz==4.0.0
+requests==2.34.2
 
 # Testing
 pytest==9.2.0

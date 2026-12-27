@@ -11,8 +11,15 @@ from typing import Any
 
 import telebot
 
-from src.betting_rules import BettingEvaluation, MarketLines, evaluate_betting_opportunities
+from src.betting_rules import (
+    BettingEvaluation,
+    MarketLines,
+    compute_ev_pct,
+    compute_implied_prob,
+    evaluate_betting_opportunities,
+)
 from src.config import (
+    BETS_DB_PATH,
     BOT_LOG_PATH,
     DEFAULT_BETTING_CONFIG,
     MODEL_ARTIFACT_PATH,
@@ -20,6 +27,7 @@ from src.config import (
     get_telegram_token,
 )
 from src.predict import InvalidSurfaceError, MatchPrediction, OraclePredictor, PlayerNotFoundError
+from src.storage import BetStorage
 
 logger = logging.getLogger(__name__)
 _COMMAND_PREFIX_RE = re.compile(r"^/\w+(?:@\w+)?\s*", re.IGNORECASE)
@@ -162,9 +170,109 @@ def parse_aces_command(text: str) -> tuple[dict[str, Any], MarketLines | None]:
     return core, MarketLines(**line_kwargs)
 
 
+def _parse_optional_line(raw: str) -> float | None:
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "-", "none", "null", "na", "n/a"}:
+        return None
+    return float(cleaned)
+
+
+def parse_log_command(text: str) -> dict[str, Any]:
+    """Parse `/log` arguments for logging a new bet or settling an existing bet.
+
+    Formats:
+      - Settle existing bet: `/log <id>, <WON|LOST|VOID|PENDING>`
+      - Log new bet: `/log Partit, Mercat, Línia, Quota, Stake[, Estat[, Superfície[, Notes]]]`
+    """
+    payload = _COMMAND_PREFIX_RE.sub("", text.strip(), count=1).strip()
+    if not payload:
+        raise ValueError(
+            "Falten paràmetres. Format:\n"
+            "/log Partit, Mercat, Línia, Quota, Stake[, Estat]\n"
+            "o per tancar una aposta: /log ID, WON|LOST|VOID"
+        )
+
+    parts = [p.strip() for p in payload.split(",")]
+    if len(parts) == 2:
+        try:
+            bet_id = int(parts[0])
+        except ValueError as exc:
+            raise ValueError(
+                "Per actualitzar una aposta existent usa `/log ID, ESTAT` (ex: `/log 1, WON`). "
+                "Per registrar-ne una de nova calen com a mínim 5 camps: Partit, Mercat, Línia, Quota, Stake."
+            ) from exc
+        if not parts[1]:
+            raise ValueError("Cal indicar el nou estat (WON, LOST, VOID o PENDING).")
+        return {"action": "settle", "bet_id": bet_id, "status": parts[1]}
+
+    if len(parts) < 5:
+        raise ValueError(
+            f"Calen com a mínim 5 paràmetres separats per comes (rebuts {len(parts)}): "
+            "Partit, Mercat, Línia, Quota, Stake."
+        )
+
+    match_name = parts[0]
+    market = parts[1]
+    try:
+        line = _parse_optional_line(parts[2])
+    except ValueError as exc:
+        raise ValueError(f"Línia invàlida '{parts[2]}'. Usa un número o '-' per H2H.") from exc
+
+    try:
+        odds = float(parts[3])
+        stake = float(parts[4])
+    except ValueError as exc:
+        raise ValueError("La quota i l'stake han de ser numèrics (ex: 1.90, 1.0).") from exc
+
+    status = parts[5] if len(parts) >= 6 and parts[5] else "PENDING"
+    surface_type = parts[6] if len(parts) >= 7 and parts[6] else None
+    notes = ", ".join(parts[7:]).strip() if len(parts) >= 8 else None
+    if notes == "":
+        notes = None
+
+    return {
+        "action": "log",
+        "match_name": match_name,
+        "market": market,
+        "line": line,
+        "odds": odds,
+        "stake": stake,
+        "status": status,
+        "surface_type": surface_type,
+        "notes": notes,
+    }
+
+
+def _format_ou_line_ev(
+    label: str,
+    line: float,
+    probs: tuple[float, float, float],
+    over_odds: float | None,
+    under_odds: float | None,
+) -> str:
+    p_over, p_under, p_push = probs
+    parts = [f"P(Over) {p_over * 100:.1f}%", f"P(Under) {p_under * 100:.1f}%"]
+    if p_push > 0.001:
+        parts.append(f"Push {p_push * 100:.1f}%")
+
+    ev_parts: list[str] = []
+    if over_odds is not None and over_odds > 1.0:
+        ev_o = compute_ev_pct(p_over, over_odds, prob_push=p_push)
+        imp_o = compute_implied_prob(over_odds)
+        ev_parts.append(f"Over@{over_odds:.2f} (impl {imp_o * 100:.1f}%): <b>EV {ev_o * 100:+.1f}%</b>")
+    if under_odds is not None and under_odds > 1.0:
+        ev_u = compute_ev_pct(p_under, under_odds, prob_push=p_push)
+        imp_u = compute_implied_prob(under_odds)
+        ev_parts.append(f"Under@{under_odds:.2f} (impl {imp_u * 100:.1f}%): <b>EV {ev_u * 100:+.1f}%</b>")
+
+    ev_suffix = f" | {' / '.join(ev_parts)}" if ev_parts else ""
+    return f"• <b>{escape_html(label)}</b> ({line:.1f}): {' | '.join(parts)}{ev_suffix}"
+
+
 def format_prediction_html(
     prediction: MatchPrediction,
     evaluation: BettingEvaluation,
+    lines_input: MarketLines | None = None,
 ) -> str:
     """Format match prediction and betting rules cleanly in Telegram HTML."""
     p1 = prediction.player1
@@ -211,6 +319,63 @@ def format_prediction_html(
             f"<b>{escape_html(p2.canonical_name)}</b> {prediction.prob_p2_gt_p1*100:.1f}%"
         )
 
+    if lines_input is not None:
+        line_details: list[str] = []
+        if lines_input.player1_line is not None:
+            line_details.append(
+                _format_ou_line_ev(
+                    p1.canonical_name,
+                    lines_input.player1_line,
+                    prediction.prob_over_under_p1(lines_input.player1_line),
+                    lines_input.player1_over_odds,
+                    lines_input.player1_under_odds,
+                )
+            )
+        if lines_input.player2_line is not None:
+            line_details.append(
+                _format_ou_line_ev(
+                    p2.canonical_name,
+                    lines_input.player2_line,
+                    prediction.prob_over_under_p2(lines_input.player2_line),
+                    lines_input.player2_over_odds,
+                    lines_input.player2_under_odds,
+                )
+            )
+        if lines_input.global_line is not None:
+            line_details.append(
+                _format_ou_line_ev(
+                    "Total Partit",
+                    lines_input.global_line,
+                    prediction.prob_over_under_total(lines_input.global_line),
+                    lines_input.global_over_odds,
+                    lines_input.global_under_odds,
+                )
+            )
+        if (
+            (lines_input.h2h_p1_odds is not None or lines_input.h2h_p2_odds is not None)
+            and prediction.prob_p1_gt_p2 is not None
+            and prediction.prob_p2_gt_p1 is not None
+        ):
+            tie_p = float(prediction.prob_tie or 0.0)
+            h2h_evs: list[str] = []
+            if lines_input.h2h_p1_odds is not None and lines_input.h2h_p1_odds > 1.0:
+                ev1 = compute_ev_pct(prediction.prob_p1_gt_p2, lines_input.h2h_p1_odds, prob_push=tie_p)
+                h2h_evs.append(
+                    f"{escape_html(p1.canonical_name)}@{lines_input.h2h_p1_odds:.2f}: <b>EV {ev1 * 100:+.1f}%</b>"
+                )
+            if lines_input.h2h_p2_odds is not None and lines_input.h2h_p2_odds > 1.0:
+                ev2 = compute_ev_pct(prediction.prob_p2_gt_p1, lines_input.h2h_p2_odds, prob_push=tie_p)
+                h2h_evs.append(
+                    f"{escape_html(p2.canonical_name)}@{lines_input.h2h_p2_odds:.2f}: <b>EV {ev2 * 100:+.1f}%</b>"
+                )
+            if h2h_evs:
+                line_details.append(f"• <b>H2H</b>: {' | '.join(h2h_evs)}")
+
+        if line_details:
+            lines.append("")
+            lines.append("📈 <b>Probabilitats i +EV% de línies:</b>")
+            lines.extend(line_details)
+
     if prediction.warnings:
         lines.append("")
         lines.append("ℹ️ <b>Avisos de dades:</b>")
@@ -252,10 +417,92 @@ def format_error_html(
     return "\n".join(parts)
 
 
+def format_bet_logged_html(bet: dict[str, Any], updated: bool = False) -> str:
+    """Format a logged or settled bet confirmation in escaped Telegram HTML."""
+    title = "Aposta actualitzada" if updated else "Aposta registrada"
+    line_txt = f" {float(bet['line']):.1f}" if bet.get("line") is not None else ""
+    profit = float(bet.get("profit_units", 0.0))
+    profit_txt = f" | Profit: <b>{profit:+.2f}U</b>" if bet["status"] in {"WON", "LOST"} else ""
+    parts = [
+        f"📝 <b>{title} (#{int(bet['id'])})</b>",
+        f"🎾 Partit: <b>{escape_html(bet['match_name'])}</b>",
+        (
+            f"📌 Mercat: <code>{escape_html(bet['market'])}{escape_html(line_txt)}</code> | "
+            f"Quota: <b>{float(bet['odds']):.2f}</b> | Stake: <b>{float(bet['stake']):.2f}U</b>"
+        ),
+        f"📊 Estat: <b>{escape_html(bet['status'])}</b>{profit_txt}",
+    ]
+    if bet.get("surface_type"):
+        parts.append(f"🌍 Superfície: {escape_html(bet['surface_type'])}")
+    if bet.get("notes"):
+        parts.append(f"🗒️ Notes: {escape_html(bet['notes'])}")
+    return "\n".join(parts)
+
+
+def format_stats_html(
+    stats: dict[str, Any],
+    recent_bets: list[dict[str, Any]] | None = None,
+) -> str:
+    """Format SQLite betting statistics in escaped Telegram HTML."""
+    ov = stats["overall"]
+    if ov.total_bets == 0:
+        return (
+            "📊 <b>Estadístiques Oracle V3.0</b>\n\n"
+            "Encara no hi ha apostes registrades a <code>data/bets.db</code>.\n"
+            "Exemple per registrar-ne una:\n"
+            "<code>/log Sinner vs Alcaraz, OVER_IND, 8.5, 1.90, 1.0, PENDING</code>"
+        )
+
+    lines: list[str] = [
+        "📊 <b>Estadístiques Oracle V3.0 (SQLite)</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        (
+            f"🎯 Total apostes: <b>{ov.total_bets}</b> "
+            f"(Tancades: {ov.settled_bets} | Pendents: {ov.pending_bets} | Nul·les: {ov.void_bets})"
+        ),
+        (
+            f"✅ Balanç: <b>{ov.wins}W - {ov.losses}L</b> "
+            f"(Win rate: <b>{ov.win_rate_pct:.1f}%</b>)"
+        ),
+        (
+            f"💰 Staked: <b>{ov.total_staked:.2f}U</b> | "
+            f"Profit net: <b>{ov.net_profit:+.2f}U</b> | "
+            f"Yield: <b>{ov.yield_pct:+.2f}%</b>"
+        ),
+        "",
+        "📂 <b>Per mercat:</b>",
+    ]
+
+    by_market = stats.get("by_market", {})
+    for mg in ("OVER", "UNDER", "H2H"):
+        ms = by_market.get(mg)
+        if ms is None:
+            continue
+        lines.append(
+            f"• <b>{escape_html(mg)}</b>: {ms.wins}W-{ms.losses}L "
+            f"({ms.win_rate_pct:.1f}%) | Profit <b>{ms.net_profit:+.2f}U</b> | "
+            f"Yield <b>{ms.yield_pct:+.2f}%</b>"
+        )
+
+    if recent_bets:
+        lines.append("")
+        lines.append("🕒 <b>Últimes apostes:</b>")
+        for b in recent_bets[:5]:
+            line_txt = f" {float(b['line']):.1f}" if b.get("line") is not None else ""
+            lines.append(
+                f"• #{int(b['id'])} {escape_html(b['match_name'])} — "
+                f"<code>{escape_html(b['market'])}{escape_html(line_txt)}</code> @ {float(b['odds']):.2f} "
+                f"({float(b['stake']):.1f}U) → <b>{escape_html(b['status'])}</b>"
+            )
+
+    return "\n".join(lines)
+
+
 def create_bot(
     token: str | None = None,
     allowed_chat_ids: tuple[int, ...] | None = None,
     predictor: OraclePredictor | None = None,
+    storage: BetStorage | None = None,
 ) -> telebot.TeleBot:
     """Create and configure the TeleBot instance with handlers and access control."""
     bot_token = get_telegram_token() if token is None else token
@@ -266,6 +513,7 @@ def create_bot(
 
     auth_chats = get_allowed_chat_ids() if allowed_chat_ids is None else allowed_chat_ids
     oracle = predictor or OraclePredictor.from_artifact(MODEL_ARTIFACT_PATH)
+    bet_store = storage or BetStorage(BETS_DB_PATH)
     bot = telebot.TeleBot(bot_token, parse_mode="HTML")
 
     def _is_authorized(message: Any) -> bool:
@@ -290,7 +538,11 @@ def create_bot(
             "📌 <b>Exemple Outdoor:</b>\n"
             "<code>/aces Jannik Sinner, Carlos Alcaraz, Hard, 0, 3, 22.5</code>\n\n"
             "📌 <b>Exemple Indoor:</b>\n"
-            "<code>/aces Alexander Zverev, Ugo Humbert, Hard, 1, 3, 20.5</code>"
+            "<code>/aces Alexander Zverev, Ugo Humbert, Hard, 1, 3, 20.5</code>\n\n"
+            "📝 <b>Registre i estadístiques (SQLite):</b>\n"
+            "<code>/log Sinner vs Alcaraz, OVER_IND, 8.5, 1.90, 1.0, PENDING</code>\n"
+            "<code>/log 1, WON</code> (actualitzar resultat)\n"
+            "<code>/stats</code>"
         )
         bot.reply_to(message, help_text, parse_mode="HTML")
 
@@ -313,7 +565,7 @@ def create_bot(
                 lines=lines,
                 config=DEFAULT_BETTING_CONFIG,
             )
-            response = format_prediction_html(prediction, evaluation)
+            response = format_prediction_html(prediction, evaluation, lines_input=lines)
             bot.reply_to(message, response, parse_mode="HTML")
         except PlayerNotFoundError as exc:
             logger.info("Player lookup failed: %s", exc)
@@ -339,6 +591,79 @@ def create_bot(
                 message,
                 format_error_html(
                     "Error en processar la comanda",
+                    f"{type(exc).__name__}: {exc}",
+                ),
+                parse_mode="HTML",
+            )
+
+    @bot.message_handler(commands=["log"])
+    def handle_log(message: Any) -> None:
+        if not _is_authorized(message):
+            logger.warning("Unauthorized /log access attempt from chat_id=%s", message.chat.id)
+            bot.reply_to(
+                message,
+                format_error_html("Accés denegat", "Aquest xat no està autoritzat."),
+                parse_mode="HTML",
+            )
+            return
+
+        try:
+            parsed = parse_log_command(message.text or "")
+            if parsed["action"] == "settle":
+                bet = bet_store.update_bet_result(parsed["bet_id"], parsed["status"])
+                response = format_bet_logged_html(bet, updated=True)
+            else:
+                bet = bet_store.log_bet(
+                    match_name=parsed["match_name"],
+                    market=parsed["market"],
+                    line=parsed["line"],
+                    odds=parsed["odds"],
+                    stake=parsed["stake"],
+                    status=parsed["status"],
+                    surface_type=parsed["surface_type"],
+                    notes=parsed["notes"],
+                )
+                response = format_bet_logged_html(bet, updated=False)
+            bot.reply_to(message, response, parse_mode="HTML")
+        except ValueError as exc:
+            logger.info("Invalid /log input: %s", exc)
+            bot.reply_to(
+                message,
+                format_error_html("Paràmetres invàlids per a /log", str(exc)),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            logger.exception("Unexpected error handling /log: %s", message.text)
+            bot.reply_to(
+                message,
+                format_error_html(
+                    "Error registrant l'aposta",
+                    f"{type(exc).__name__}: {exc}",
+                ),
+                parse_mode="HTML",
+            )
+
+    @bot.message_handler(commands=["stats"])
+    def handle_stats(message: Any) -> None:
+        if not _is_authorized(message):
+            logger.warning("Unauthorized /stats access attempt from chat_id=%s", message.chat.id)
+            bot.reply_to(
+                message,
+                format_error_html("Accés denegat", "Aquest xat no està autoritzat."),
+                parse_mode="HTML",
+            )
+            return
+
+        try:
+            stats = bet_store.get_stats()
+            recent = bet_store.list_bets(limit=5)
+            bot.reply_to(message, format_stats_html(stats, recent_bets=recent), parse_mode="HTML")
+        except Exception as exc:
+            logger.exception("Unexpected error handling /stats: %s", message.text)
+            bot.reply_to(
+                message,
+                format_error_html(
+                    "Error consultant estadístiques",
                     f"{type(exc).__name__}: {exc}",
                 ),
                 parse_mode="HTML",
