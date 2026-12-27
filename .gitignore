@@ -11,8 +11,10 @@ venv/
 # Legacy notebook backup contains plaintext token - keep local only, never commit
 archive/main_v2_backup.ipynb
 
-# Personal betting history export
+# Personal betting history export & local SQLite DB
 data/tml-data/Export_Bet-Analytix.csv
+data/*.db
+data/*.sqlite*
 
 # Logs and temporary runtime outputs
 logs/

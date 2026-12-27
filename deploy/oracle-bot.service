@@ -1,0 +1,17 @@
+[Unit]
+Description=Oracle ATP Aces Telegram Bot (V3.0)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/oriol/Oriol/Projecte ML
+EnvironmentFile=/home/oriol/Oriol/Projecte ML/.env
+ExecStart=/home/oriol/Oriol/Projecte ML/enviroment/bin/python -m src.bot
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/oriol/Oriol/Projecte ML/logs/bot_stdout.log
+StandardError=append:/home/oriol/Oriol/Projecte ML/logs/bot_stderr.log
+
+[Install]
+WantedBy=multi-user.target

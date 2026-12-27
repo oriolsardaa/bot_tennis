@@ -171,8 +171,17 @@ def format_prediction_html(
     p2 = prediction.player2
     cond_label = "Indoor 🏟️" if prediction.indoor == 1 else "Outdoor ☀️"
 
+    def _fmt_interval(side) -> str:
+        if side.p25 is not None and side.p75 is not None:
+            return f" | P25–P75: {side.p25:.0f}–{side.p75:.0f}"
+        return ""
+
+    tot_interval = ""
+    if prediction.total_p25 is not None and prediction.total_p75 is not None:
+        tot_interval = f" (P25–P75: {prediction.total_p25:.0f}–{prediction.total_p75:.0f})"
+
     lines: list[str] = [
-        "🎾 <b>ORACLE V2.0 (Fixed)</b>",
+        "🎾 <b>ORACLE V3.0 (XGB + NegBin)</b>",
         (
             f"👤 <b>{escape_html(p1.canonical_name)}</b> ({p1.height_cm:.0f}cm, {escape_html(p1.hand)}) "
             f"vs <b>{escape_html(p2.canonical_name)}</b> ({p2.height_cm:.0f}cm, {escape_html(p2.hand)})"
@@ -183,15 +192,24 @@ def format_prediction_html(
         f"📊 Línia Mercat: <b>{prediction.total_games:.1f} Jocs</b> (dades fins {escape_html(prediction.dataset_max_date)})",
         "━━━━━━━━━━━━━━━━━━",
         (
-            f"👉 {escape_html(p1.canonical_name)}: <b>{p1.predicted_aces:.1f} Aces</b> "
+            f"👉 {escape_html(p1.canonical_name)}: <b>{p1.predicted_aces:.1f} Aces</b>"
+            f"{_fmt_interval(p1)} "
             f"({p1.predicted_ace_rate * 100:.1f}% | mostra {escape_html(prediction.surface_type)}: {p1.surface_type_matches})"
         ),
         (
-            f"👉 {escape_html(p2.canonical_name)}: <b>{p2.predicted_aces:.1f} Aces</b> "
+            f"👉 {escape_html(p2.canonical_name)}: <b>{p2.predicted_aces:.1f} Aces</b>"
+            f"{_fmt_interval(p2)} "
             f"({p2.predicted_ace_rate * 100:.1f}% | mostra {escape_html(prediction.surface_type)}: {p2.surface_type_matches})"
         ),
-        f"➕ Total projectat: <b>{prediction.total_predicted_aces:.1f} Aces</b>",
+        f"➕ Total projectat: <b>{prediction.total_predicted_aces:.1f} Aces</b>{tot_interval}",
     ]
+    if prediction.prob_p1_gt_p2 is not None and prediction.prob_p2_gt_p1 is not None:
+        tie_pct = float(prediction.prob_tie or 0.0) * 100.0
+        lines.append(
+            f"⚔️ H2H Aces: <b>{escape_html(p1.canonical_name)}</b> {prediction.prob_p1_gt_p2*100:.1f}% | "
+            f"Empat {tie_pct:.1f}% | "
+            f"<b>{escape_html(p2.canonical_name)}</b> {prediction.prob_p2_gt_p1*100:.1f}%"
+        )
 
     if prediction.warnings:
         lines.append("")
@@ -263,7 +281,7 @@ def create_bot(
             return
 
         help_text = (
-            "Hola! Soc l'<b>Oracle ATP Aces V2.0</b> 🤖🎾\n\n"
+            "Hola! Soc l'<b>Oracle ATP Aces V3.0</b> 🤖🎾\n\n"
             "<b>Ús bàsic (6 paràmetres):</b>\n"
             "<code>/aces Jugador 1, Jugador 2, Superfície, Indoor(0/1), Sets(3/5), TotalJocs</code>\n\n"
             "<b>Ús ampliat amb línies/quotes Winamax (opcional):</b>\n"
