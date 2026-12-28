@@ -57,6 +57,10 @@ Pipeline modular de Machine Learning i bot de Telegram per predir aces de tennis
   ```bash
   ./enviroment/bin/python -m src.bot
   ```
+- **Engegar la interfície web local (Streamlit):**
+  ```bash
+  ./run_web.sh
+  ```
 
 ## Ús del bot de Telegram
 
