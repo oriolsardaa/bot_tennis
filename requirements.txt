@@ -1,0 +1,17 @@
+# Core Data & ML stack (verified compatible with pandas 3.0.6 & numpy 2.5.3)
+numpy==2.5.3
+pandas==3.0.6
+scipy==1.18.1
+scikit-learn==1.9.1
+joblib==1.6.0
+xgboost==3.4.1
+
+# Telegram bot, web UI, configuration & data updates
+pyTelegramBotAPI==4.37.0
+python-dotenv==1.2.4
+RapidFuzz==4.0.0
+requests==2.34.2
+streamlit==1.69.0
+
+# Testing
+pytest==9.2.0
